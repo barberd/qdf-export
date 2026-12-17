@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+#
+# qdf_export.py -- export Quicken QDF transactions to QIF and OFX.
+# Copyright (C) 2026  Don Barber
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along with
+# this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+"""
+qdf_export.py -- read a Quicken QDF data file and export its transactions to QIF and OFX.
+
+Drop a .QDF file onto this script (Windows), or run:  python qdf_export.py "My Data.QDF"
+
+It decrypts the file (no Quicken needed), reads the accounts and transactions, and writes a
+folder next to the input file containing:
+    all_accounts.qif      combined QIF with every account
+    <account>.qif         one QIF per account
+    <account>.ofx         one OFX per account
+
+If the file is password-protected, you'll be prompted for the password.
+
+Requires Python 3 and two small packages:  pip install pycryptodome olefile
+See README for step-by-step install instructions.
+"""
+
+import struct, sys, os, collections, datetime
+
+try:
+    from Crypto.Cipher import ARC2, AES
+except ImportError:
+    try:
+        from Cryptodome.Cipher import ARC2, AES
+    except ImportError:
+        print("\nMissing required package 'pycryptodome'.")
+        print("Install it with:  pip install pycryptodome olefile\n")
+        input("Press Enter to close...")
+        sys.exit(1)
+
+import hashlib
+
+PS = 0x1010
+
+
+# =====================================================================================
+#  Decryption  (standalone; no Quicken / no DLL needed)
+# =====================================================================================
+_DEFAULT_PRIMITIVE = bytes.fromhex("9bb8a0dade82e25eac5ffb148eab7f4c9fbd4c30")   # no-password files
+
+
+def _password_primitive(password):
+    h = bytearray(hashlib.sha1(password.encode("latin1")).digest())
+    h[0:10] = b"\x00" * 10
+    h = bytes(h)
+    for _ in range(1272):
+        h = hashlib.sha1(h).digest()
+    return h
+
+
+def _data_key(blob40, primitive):
+    x = primitive[8:20] + primitive[0:8]
+    for _ in range(1000):
+        x = hashlib.md5(x).digest()
+    pk = ARC2.new(x[:8], ARC2.MODE_CBC, x[8:16], effective_keylen=80).decrypt(blob40)
+    if pk[32:] != bytes([8]) * 8:
+        return None            # wrong password / not this scheme
+    return pk[:32]
+
+
+def _mixed_key(pk, material):
+    mk = bytearray(pk)
+    for i in range(32):
+        mk[i] ^= i
+    for j in range(8):
+        mk[j]      ^= material[j]
+        mk[j + 8]  ^= (material[j] + 1) & 0xFF
+        mk[j + 16] ^= (material[j] + 2) & 0xFF
+        mk[j + 24] ^= (material[j] + 3) & 0xFF
+    return bytes(mk)
+
+
+def _descramble(page):
+    p = bytearray(page)
+    for o in (14, 12, 10, 8, 6, 4, 2, 0):
+        j = struct.unpack_from("<I", p, o)[0] % 0xFDF
+        p[0x30 + j] ^= p[0x31 + j]
+    return bytes(p)
+
+
+def _read_qdf_stream(path):
+    d = open(path, "rb").read()
+    if d[:4] == bytes.fromhex("ac9ebd8f"):
+        return d
+    # OLE/CFB container -> pull the .QDF stream
+    try:
+        import olefile
+    except ImportError:
+        raise SystemExit("Missing required package 'olefile'.  Install:  pip install olefile")
+    return olefile.OleFileIO(path).openstream(".QDF").read()
+
+
+def decrypt_qdf(path, password=None):
+    d = _read_qdf_stream(path)
+    if d[:4] != bytes.fromhex("ac9ebd8f") or d[4:8] != bytes.fromhex("00000600"):
+        raise SystemExit("This does not look like a Quicken v6 QDF file.")
+    primitive = _password_primitive(password) if password else _DEFAULT_PRIMITIVE
+    pk = _data_key(d[0x108:0x108 + 40], primitive)
+    if pk is None:
+        return None
+    out = bytearray()
+    for n in range(len(d) // PS):
+        page = d[n * PS:(n + 1) * PS]
+        if n == 0:
+            material = page[0x260:0x280]
+            body = AES.new(_mixed_key(pk, material), AES.MODE_CBC, material[:16]).decrypt(page[0x280:0x280 + 0xD90])
+            out += page[:0x280] + body
+        else:
+            p = _descramble(page)
+            material = p[0:0x20]
+            body = AES.new(_mixed_key(pk, material), AES.MODE_CBC, material[:16]).decrypt(p[0x20:0x20 + 0xFF0])
+            out += material + body
+    return bytes(out)
+
+
+# =====================================================================================
+#  Parser  (decrypted paged B-tree store)
+# =====================================================================================
+class QDF:
+    def __init__(self, data):
+        self.d = data
+        self.npg = len(data) // PS
+        self.entries = []
+        self.records = collections.defaultdict(dict)
+        self._index()
+        self._load()
+        self.strings = {}
+        self.accts = {}
+        self._tables()
+
+    def pg(self, n):
+        return self.d[n * PS:(n + 1) * PS]
+
+    def _index(self):
+        for n in range(self.npg):
+            p = self.pg(n)
+            if n == 0 or struct.unpack_from("<H", p, 0x24)[0] != 8:
+                continue
+            esize = struct.unpack_from("<I", p, 0x30)[0]
+            if esize not in (12, 14):
+                continue
+            cnt = struct.unpack_from("<H", p, 0x34)[0]
+            if cnt > (PS - 0x36) // esize:
+                continue
+            for k in range(cnt):
+                fp, ln, lid = struct.unpack_from("<III", p, 0x36 + k * esize)
+                if fp:
+                    self.entries.append((fp, ln, lid))
+
+    def _readrec(self, fp, total):
+        out = bytearray(); rt = None; seen = set(); v = fp
+        while v:
+            page = v & 0xFFFFF; off = 0x30 + (v >> 20)
+            if page >= self.npg or (page, off) in seen:
+                break
+            seen.add((page, off)); p = self.pg(page)
+            kind = struct.unpack_from("<H", p, off)[0]
+            size = struct.unpack_from("<H", p, off + 2)[0]
+            nxt = struct.unpack_from("<I", p, off + 4)[0]
+            if rt is None:
+                rt = kind & 0x7FFF
+            out += p[off + 8:off + 8 + size]; v = nxt
+            if len(out) >= total:
+                break
+        return rt, bytes(out[:total])
+
+    def _load(self):
+        for fp, ln, lid in self.entries:
+            rt, pl = self._readrec(fp, ln)
+            if rt is not None:
+                self.records[rt][lid] = pl
+
+    def _tables(self):
+        for lid, pl in self.records.get(0x00, {}).items():
+            if len(pl) >= 10:
+                self.strings[struct.unpack_from("<I", pl, 0)[0]] = pl[10:].split(b"\0")[0].decode("cp1252", "replace")
+        for lid, pl in self.records.get(0x80, {}).items():
+            if len(pl) >= 261:
+                self.accts[struct.unpack_from("<I", pl, 0)[0]] = (pl[4], pl[5:261].split(b"\0")[0].decode("cp1252", "replace"))
+
+
+# =====================================================================================
+#  Export  (QIF + OFX)
+# =====================================================================================
+KIND_QIF = {0: "Cat", 1: "Cat", 3: "Bank", 4: "CCard", 5: "Cash", 6: "Oth A", 7: "Oth L"}
+KIND_OFX = {3: ("CHECKING", False), 4: ("CREDITCARD", True), 5: ("CHECKING", False),
+            6: ("SAVINGS", False), 7: ("CREDITCARD", True)}
+ACCOUNT_KINDS = {3, 4, 5, 6, 7}
+
+
+def _s(q, ref):
+    return q.strings.get(ref, "") if ref else ""
+
+
+def _collect(q):
+    splits = collections.defaultdict(list)
+    for lid, p in sorted(q.records.get(0x0B3, {}).items()):
+        if len(p) < 8:
+            continue
+        parent = struct.unpack_from("<I", p, 0)[0]
+        count = struct.unpack_from("<H", p, 6)[0]
+        for i in range(count):
+            b = 8 + 77 * i
+            if b + 20 > len(p):
+                break
+            splits[parent].append((struct.unpack_from("<I", p, b)[0],
+                                   struct.unpack_from("<I", p, b + 8)[0],
+                                   struct.unpack_from("<q", p, b + 12)[0]))
+    by_acct = collections.defaultdict(list)
+    for lid, p in q.records.get(0xF7, {}).items():
+        if len(p) < 0x6B:
+            continue
+        by_acct[struct.unpack_from("<H", p, 0x04)[0]].append((lid, p))
+    return splits, by_acct
+
+
+def _fitid_map(q):
+    m = {}
+    for rt in (0x086, 0x13C):
+        for lid, p in q.records.get(rt, {}).items():
+            if len(p) <= 0x81:
+                continue
+            ref = struct.unpack_from("<I", p, 0)[0]
+            fit = p[0x81:].split(b"\0")[0].decode("latin1", "replace").strip()
+            if fit:
+                m.setdefault(ref, fit)
+    return m
+
+
+# --- investment accounts (kind 8) ---
+# QDF investment action codes -> (QIF action, OFX action kind). OFX kind: BUY/SELL/INCOME/REINV/
+# XFER (share transfer) / BANK (cash in/out of the investment account).
+_INV_ACTIONS = {
+    0x01: ("Buy", "BUY"),       0x02: ("BuyX", "BUY"),
+    0x03: ("CGLong", "INCOME"), 0x05: ("CGShort", "INCOME"),
+    0x07: ("Div", "INCOME"),    0x09: ("IntInc", "INCOME"),
+    0x0C: ("ReinvDiv", "REINV"),0x0D: ("ReinvLg", "REINV"), 0x0E: ("ReinvSh", "REINV"),
+    0x10: ("RtrnCap", "INCOME"),
+    0x11: ("Sell", "SELL"),     0x12: ("SellX", "SELL"),
+    0x13: ("ShrsIn", "XFER"),   0x14: ("ShrsOut", "XFER"),
+    0x15: ("StkSplit", "SPLIT"),
+    0x16: ("XIn", "BANK"),      0x17: ("XOut", "BANK"),
+    0x19: ("ReinvInt", "REINV"),0x1B: ("IntIncX", "INCOME"),
+    0x22: ("Grant", "OTHER"),   0x23: ("Vest", "OTHER"),   0x24: ("Exercise", "OTHER"),
+    0x27: ("ShtSell", "SELL"),  0x2C: ("ContribX", "BANK"), 0x2D: ("WithdrwX", "BANK"),
+}
+
+
+def _securities(q):
+    """0x0f2 security id -> (name, ticker)."""
+    out = {}
+    for lid, p in q.records.get(0xF2, {}).items():
+        name = p[4:].split(b"\0")[0].decode("cp1252", "replace") if len(p) > 4 else ""
+        ticker = p[0x91:].split(b"\0")[0].decode("cp1252", "replace") if len(p) > 0x91 else ""
+        out[lid] = (name, ticker)
+    return out
+
+
+def _price_map(q):
+    """0x0f8 companion: price-per-share (share64) at +184, keyed by parent txn ref."""
+    out = {}
+    for lid, p in q.records.get(0xF8, {}).items():
+        if len(p) >= 184 + 8:
+            out[lid] = _share64(struct.unpack_from("<q", p, 184)[0])
+    return out
+
+
+def _share64(x):
+    """Decode the share64 quantity encoding (bit63 set; frac bits62-32 /1e8; whole bits30-0;
+    bit31 sign). Returns a float, or None if not a valid share64 value."""
+    if not (x >> 63) & 1:
+        return None
+    whole = x & 0x7FFFFFFF
+    frac = (x >> 32) & 0x7FFFFFFF
+    v = whole + frac / 1e8
+    return -v if (x >> 31) & 1 else v
+
+
+def _tf_inv(p):
+    """Investment-specific 0xF7 fields."""
+    return dict(secref=struct.unpack_from("<I", p, 0x85)[0] if len(p) >= 0x89 else 0,
+                shares=_share64(struct.unpack_from("<q", p, 0x89)[0]) if len(p) >= 0x91 else None,
+                action=struct.unpack_from("<H", p, 0x91)[0] if len(p) >= 0x93 else 0)
+
+
+def _tf(p):
+    return dict(day=p[0x06], month=p[0x07], year=p[0x08] + 1900,
+                amount=struct.unpack_from("<q", p, 0x24)[0],
+                checknum=struct.unpack_from("<i", p, 0x30)[0],
+                catref=struct.unpack_from("<I", p, 0x4E)[0],
+                flags=struct.unpack_from("<I", p, 0x5F)[0],
+                payee_ref=struct.unpack_from("<I", p, 0x63)[0],
+                memo_ref=struct.unpack_from("<I", p, 0x67)[0])
+
+
+def _safe(name):
+    keep = "".join(c if (c.isalnum() or c in " -_") else "_" for c in name).strip()
+    return (keep or "account").replace(" ", "_")
+
+
+def _qif_catline(q, catref):
+    ent = q.accts.get(catref)
+    if not ent:
+        return None
+    kind, name = ent
+    return f"[{name}]" if kind in ACCOUNT_KINDS else name
+
+
+def _qif_block(out, q, aid, splits, by_acct, secs=None):
+    kind, name = q.accts[aid]
+    if kind == 8:
+        _qif_invest_block(out, q, aid, by_acct, secs or _securities(q), _price_map(q))
+        return
+    qtype = KIND_QIF.get(kind, "Bank")
+    if qtype == "Cat":
+        qtype = "Bank"
+    out.write(f"!Account\nN{name}\nT{qtype}\n^\n!Type:{qtype}\n")
+    for lid, p in sorted(by_acct[aid], key=lambda t: (t[1][0x08], t[1][0x07], t[1][0x06])):
+        f = _tf(p)
+        out.write(f"D{f['month']:d}/{f['day']:d}/{f['year']:d}\n")
+        out.write(f"T{f['amount']/100:.2f}\n")
+        if f["checknum"]:
+            out.write(f"N{f['checknum']}\n")
+        if f["flags"] & 0x1C:
+            out.write("CX\n" if (f["flags"] >> 0x17) & 1 else "C*\n")
+        pay = _s(q, f["payee_ref"])
+        if pay:
+            out.write(f"P{pay}\n")
+        memo = _s(q, f["memo_ref"])
+        if memo:
+            out.write(f"M{memo}\n")
+        cl = _qif_catline(q, f["catref"])
+        if cl:
+            out.write(f"L{cl}\n")
+        for s_cat, s_memo, s_amt in splits.get(lid, []):
+            scl = _qif_catline(q, s_cat)
+            out.write(f"S{scl if scl else ''}\n")
+            sm = _s(q, s_memo)
+            if sm:
+                out.write(f"E{sm}\n")
+            out.write(f"${s_amt/100:.2f}\n")
+        out.write("^\n")
+
+
+def _qif_invest_block(out, q, aid, by_acct, secs, prices):
+    """QIF !Type:Invst block for an investment (kind 8) account.
+    Fields: D date, N action, Y security, I price, Q quantity, T amount, M memo, L transfer acct."""
+    name = q.accts[aid][1]
+    out.write(f"!Account\nN{name}\nTInvst\n^\n!Type:Invst\n")
+    for lid, p in sorted(by_acct[aid], key=lambda t: (t[1][0x08], t[1][0x07], t[1][0x06])):
+        f = _tf(p)
+        inv = _tf_inv(p)
+        qif_act = _INV_ACTIONS.get(inv["action"], (None, None))[0]
+        out.write(f"D{f['month']:d}/{f['day']:d}/{f['year']:d}\n")
+        if qif_act:
+            out.write(f"N{qif_act}\n")
+        sec = secs.get(inv["secref"])
+        if sec and sec[0]:
+            out.write(f"Y{sec[0]}\n")
+        price = prices.get(lid)
+        if price is not None and price != 0:
+            out.write(f"I{price:.6f}\n")
+        if inv["shares"] is not None and inv["shares"] != 0:
+            out.write(f"Q{abs(inv['shares']):.6f}\n")
+        out.write(f"T{f['amount']/100:.2f}\n")
+        memo = _s(q, f["memo_ref"])
+        if memo:
+            out.write(f"M{memo}\n")
+        # transfer/cash actions: L is the other account (category field points at an account)
+        cl = _qif_catline(q, f["catref"])
+        if cl and cl.startswith("["):
+            out.write(f"L{cl}\n")
+        out.write("^\n")
+
+
+def _ofx_esc(t):
+    o = []
+    for ch in t:
+        if ch in "\r\n\t":
+            o.append(" ")
+        elif ch == "&":
+            o.append("&amp;")
+        elif ch == "<":
+            o.append("&lt;")
+        elif ch == ">":
+            o.append("&gt;")
+        elif 32 <= ord(ch) < 127:
+            o.append(ch)
+    return "".join(o).strip()
+
+
+def _ofx_file(path, q, aid, by_acct, fitid, now):
+    # Investment (kind 8) accounts are NOT exported to OFX: OFX <SECID> requires a registered
+    # security identifier (CUSIP/ISIN/SEDOL), which Quicken's QDF does not store (it keeps only
+    # the security name and ticker). A ticker is not a valid UNIQUEIDTYPE and cannot be labelled
+    # CUSIP. Investment accounts are exported to QIF only (QIF identifies securities by name).
+    kind, name = q.accts[aid]
+    if kind == 8:
+        return False
+    accttype, is_cc = KIND_OFX.get(kind, ("CHECKING", False))
+    trnrs = "CCSTMTTRNRS" if is_cc else "STMTTRNRS"
+    stmtrs = "CCSTMTRS" if is_cc else "STMTRS"
+    acctfrom = "CCACCTFROM" if is_cc else "BANKACCTFROM"
+    msg = "CREDITCARDMSGSRSV1" if is_cc else "BANKMSGSRSV1"
+    txns = sorted(by_acct[aid], key=lambda t: (t[1][0x08], t[1][0x07], t[1][0x06]))
+    with open(path, "w", newline="", encoding="ascii", errors="ignore") as out:
+        w = lambda s: out.write(s + "\r\n")
+        for h in ("OFXHEADER:100", "DATA:OFXSGML", "VERSION:102", "SECURITY:NONE",
+                  "ENCODING:USASCII", "CHARSET:1252", "COMPRESSION:NONE",
+                  "OLDFILEUID:NONE", "NEWFILEUID:NONE"):
+            w(h)
+        w("")
+        w("<OFX>")
+        w("<SIGNONMSGSRSV1><SONRS><STATUS><CODE>0<SEVERITY>INFO</STATUS>")
+        w(f"<DTSERVER>{now}<LANGUAGE>ENG</SONRS></SIGNONMSGSRSV1>")
+        w(f"<{msg}><{trnrs}><TRNUID>{aid}<STATUS><CODE>0<SEVERITY>INFO</STATUS>")
+        w(f"<{stmtrs}><CURDEF>USD")
+        if is_cc:
+            w(f"<{acctfrom}><ACCTID>{aid}</{acctfrom}>")
+        else:
+            w(f"<{acctfrom}><BANKID>000000000<ACCTID>{aid}<ACCTTYPE>{accttype}</{acctfrom}>")
+        d0 = (f"{txns[0][1][0x08]+1900:04d}{txns[0][1][0x07]:02d}{txns[0][1][0x06]:02d}" if txns else now[:8])
+        d1 = (f"{txns[-1][1][0x08]+1900:04d}{txns[-1][1][0x07]:02d}{txns[-1][1][0x06]:02d}" if txns else now[:8])
+        w(f"<BANKTRANLIST><DTSTART>{d0}<DTEND>{d1}")
+        bal = 0
+        for lid, p in txns:
+            f = _tf(p)
+            bal += f["amount"]
+            tt = "CHECK" if (f["checknum"] and f["checknum"] > 0) else ("CREDIT" if f["amount"] >= 0 else "DEBIT")
+            w("<STMTTRN>")
+            w(f"<TRNTYPE>{tt}")
+            w(f"<DTPOSTED>{f['year']:04d}{f['month']:02d}{f['day']:02d}")
+            w(f"<TRNAMT>{f['amount']/100:.2f}")
+            w(f"<FITID>{_ofx_esc(fitid.get(lid, str(lid)))}")
+            if f["checknum"] and f["checknum"] > 0:
+                w(f"<CHECKNUM>{f['checknum']}")
+            pay = _ofx_esc(_s(q, f["payee_ref"]))
+            if pay:
+                w(f"<NAME>{pay[:32]}")
+            mm = _ofx_esc(_s(q, f["memo_ref"]))
+            if mm:
+                w(f"<MEMO>{mm[:255]}")
+            w("</STMTTRN>")
+        w("</BANKTRANLIST>")
+        w(f"<LEDGERBAL><BALAMT>{bal/100:.2f}<DTASOF>{now}</LEDGERBAL>")
+        w(f"</{stmtrs}></{trnrs}></{msg}>")
+        w("</OFX>")
+
+
+def convert(q, outdir):
+    os.makedirs(outdir, exist_ok=True)
+    splits, by_acct = _collect(q)
+    fitid = _fitid_map(q)
+    now = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    accts = [a for a in sorted(by_acct) if q.accts.get(a)]
+    txtotal = sum(len(by_acct[a]) for a in accts)
+
+    with open(os.path.join(outdir, "all_accounts.qif"), "w", encoding="cp1252", errors="replace") as out:
+        out.write("!Account\n")
+        for aid, (kind, name) in sorted(q.accts.items()):
+            if kind in ACCOUNT_KINDS:
+                out.write(f"N{name}\nT{KIND_QIF.get(kind, 'Bank')}\n^\n")
+        for aid in accts:
+            _qif_block(out, q, aid, splits, by_acct)
+
+    used = {}
+    names = []
+    for aid in accts:
+        base = _safe(q.accts[aid][1])
+        used[base] = used.get(base, 0) + 1
+        stem = base if used[base] == 1 else f"{base}_{used[base]}"
+        with open(os.path.join(outdir, stem + ".qif"), "w", encoding="cp1252", errors="replace") as out:
+            _qif_block(out, q, aid, splits, by_acct)
+        is_investment = (q.accts[aid][0] == 8)
+        if not is_investment:
+            _ofx_file(os.path.join(outdir, stem + ".ofx"), q, aid, by_acct, fitid, now)
+        names.append((stem, len(by_acct[aid]), is_investment))
+    return len(accts), txtotal, names
+
+
+# =====================================================================================
+#  Main  (drag-and-drop friendly)
+# =====================================================================================
+def main():
+    if len(sys.argv) < 2:
+        print("Quicken QDF exporter\n")
+        print("Usage:  python qdf_export.py  \"path\\to\\Your Data.QDF\"")
+        print("   or:  drag a .QDF file onto this script.\n")
+        input("Press Enter to close...")
+        return
+
+    inpath = sys.argv[1]
+    if not os.path.isfile(inpath):
+        print(f"File not found: {inpath}")
+        input("Press Enter to close...")
+        return
+
+    # try no-password first; if that fails, ask for a password
+    try:
+        data = decrypt_qdf(inpath)
+    except SystemExit as e:
+        print(e)
+        input("Press Enter to close...")
+        return
+    if data is None:
+        import getpass
+        print("This file appears to be password-protected.")
+        for _ in range(3):
+            pw = getpass.getpass("Enter the Quicken data-file password: ")
+            data = decrypt_qdf(inpath, pw)
+            if data is not None:
+                break
+            print("  Incorrect password, try again.")
+        if data is None:
+            print("Could not decrypt the file.")
+            input("Press Enter to close...")
+            return
+
+    q = QDF(data)
+    outdir = os.path.join(os.path.dirname(os.path.abspath(inpath)),
+                          os.path.splitext(os.path.basename(inpath))[0] + "_export")
+    naccts, ntx, names = convert(q, outdir)
+    print(f"\nExported {ntx} transactions from {naccts} account(s) to:\n  {outdir}\n")
+    print("  all_accounts.qif  (combined)")
+    for stem, n, is_inv in names:
+        if is_inv:
+            print(f"  {stem}.qif   ({n} transactions)  [investment account: QIF only, no OFX]")
+        else:
+            print(f"  {stem}.qif / {stem}.ofx   ({n} transactions)")
+    if any(is_inv for _, _, is_inv in names):
+        print("\n  Note: investment accounts are exported to QIF only. OFX requires a registered")
+        print("  security ID (CUSIP) that Quicken files do not contain, so they cannot be written")
+        print("  as valid investment OFX.")
+    print()
+    input("Done. Press Enter to close...")
+
+
+if __name__ == "__main__":
+    main()
