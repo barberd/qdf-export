@@ -22,17 +22,7 @@ anything else that reads QIF/OFX.
 
 ## How to use
 
-### 1. Download this tool
-
-1. Go to the **Releases** page of this project:
-   **https://github.com/barberd/qdf-export/releases**
-2. Under the latest release, click **`qdf_export.py`** to download it (or download the `.zip`,
-   then unzip it).
-3. Save it somewhere easy to find, like your **Desktop** or **Downloads** folder.
-
-That single `qdf_export.py` file is the whole tool — you don't need anything else from the website.
-
-### 2. Install Python
+### 1. Install Python
 
 If you don't already have Python 3, install it from the official site: **https://www.python.org/downloads/**
 
@@ -45,49 +35,43 @@ If you don't already have Python 3, install it from the official site: **https:/
 **macOS**
 1. Go to https://www.python.org/downloads/ and download the macOS installer.
 2. Open the downloaded `.pkg` and follow the prompts.
-3. (Python is now available in the Terminal app as `python3`.)
 
-### 3. Install the two packages this tool needs
+### 2. Download and extract this tool
 
-Open a terminal and run:
+1. Go to the **Releases** page: **https://github.com/barberd/qdf-export/releases**
+2. Under the latest release, download the **`Source code (zip)`**.
+3. **Extract/unzip it** (Windows: right-click → Extract All; macOS: double-click). You'll get a
+   folder containing `qdf_export.py` and a couple of helper files.
 
-**Windows** (Command Prompt or PowerShell):
-```
-pip install pycryptodome olefile
-```
+### 3. Install the required packages
 
-**macOS** (Terminal):
-```
-pip3 install pycryptodome olefile
-```
+Open the extracted folder and run the installer for your system:
+
+- **Windows:** double-click **`install-requirements.cmd`**
+- **macOS / Linux:** run **`install-requirements.sh`** (in Terminal: `sh install-requirements.sh`)
+
+This installs the two packages the tool needs (`pycryptodome` and `olefile`). You only do this once.
 
 ### 4. Run it
 
-Put `qdf_export.py` somewhere handy, then give it your Quicken file:
+Give the tool your Quicken file.
 
-**Windows** (Command Prompt / PowerShell):
+**Windows** (Command Prompt / PowerShell, from inside the extracted folder):
 ```
 python qdf_export.py "C:\path\to\My Quicken Data.QDF"
 ```
 
-**macOS / Linux** (Terminal):
+**macOS / Linux** (Terminal, from inside the extracted folder):
 ```
 python3 qdf_export.py "/path/to/My Quicken Data.QDF"
 ```
+
+Or, on **Windows**, just **drag your `.QDF` file and drop it onto `qdf_export.py`** in the folder.
 
 If the file is password-protected, you'll be asked for the password.
 
 The exported files are written into a new folder named after your file (for example
 `My Quicken Data_export`) right next to the original.
-
-### Can a Windows user just drag their .QDF onto the script?
-
-**Yes** — if Python was installed from python.org with the default options (which associates `.py`
-files with the Python launcher). Just drag your `.QDF` file and drop it on top of `qdf_export.py` in
-Explorer. A window will open, run the export, and (for password-protected files) prompt you for the
-password.
-
-If drag-and-drop does nothing, use the command-line method in step 4 instead — it always works.
 
 ---
 
@@ -118,7 +102,7 @@ non-password files are supported.
 
 ## Troubleshooting
 
-- **"Missing required package 'pycryptodome' / 'olefile'"** — run the `pip install` command in step 3.
+- **"Missing required package 'pycryptodome' / 'olefile'"** — run the installer from step 3 (`install-requirements.cmd` on Windows, `install-requirements.sh` on macOS/Linux).
 - **"This does not look like a Quicken v6 QDF file"** — the file may be a much older Quicken format,
   or not a `.QDF` at all.
 - **Wrong password** — you get three tries; the password is the one you set in Quicken under
