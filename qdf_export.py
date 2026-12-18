@@ -22,8 +22,10 @@ Drop a .QDF file onto this script (Windows), or run:  python qdf_export.py "My D
 It decrypts the file (no Quicken needed), reads the accounts and transactions, and writes a
 folder next to the input file containing:
     all_accounts.qif      combined QIF with every account
+    all_accounts.csv      combined CSV (spreadsheet) with every account
     <account>.qif         one QIF per account
-    <account>.ofx         one OFX per account
+    <account>.ofx         one OFX per account (except investment accounts)
+    <account>.csv         one CSV per account
 
 If the file is password-protected, you'll be prompted for the password.
 
@@ -31,7 +33,7 @@ Requires Python 3 and two small packages:  pip install pycryptodome olefile
 See README for step-by-step install instructions.
 """
 
-import struct, sys, os, collections, datetime
+import struct, sys, os, collections, datetime, csv
 
 try:
     from Crypto.Cipher import ARC2, AES
@@ -463,10 +465,66 @@ def _ofx_file(path, q, aid, by_acct, fitid, now):
         w("</OFX>")
 
 
+CSV_COLUMNS = ["account", "date", "amount", "payee", "memo", "check_num", "category",
+               "cleared", "action", "security", "quantity", "price", "fitid"]
+
+
+def _csv_rows(q, aid, splits, by_acct, fitid, prices, secs):
+    """Yield one dict per transaction (and per split line) for CSV output."""
+    acct_name = q.accts[aid][1]
+    is_inv = (q.accts[aid][0] == 8)
+    for lid, p in sorted(by_acct[aid], key=lambda t: (t[1][0x08], t[1][0x07], t[1][0x06])):
+        f = _tf(p)
+        cl = _qif_catline(q, f["catref"]) or ""
+        cleared = ""
+        if f["flags"] & 0x1C:
+            cleared = "reconciled" if (f["flags"] >> 0x17) & 1 else "cleared"
+        row = {
+            "account": acct_name,
+            "date": f"{f['year']:04d}-{f['month']:02d}-{f['day']:02d}",
+            "amount": f"{f['amount']/100:.2f}",
+            "payee": _s(q, f["payee_ref"]),
+            "memo": _s(q, f["memo_ref"]),
+            "check_num": (f["checknum"] if f["checknum"] else ""),
+            "category": cl,
+            "cleared": cleared,
+            "action": "", "security": "", "quantity": "", "price": "",
+            "fitid": fitid.get(lid, str(lid)),
+        }
+        if is_inv:
+            inv = _tf_inv(p)
+            row["action"] = _INV_ACTIONS.get(inv["action"], ("", ""))[0]
+            sec = secs.get(inv["secref"])
+            row["security"] = sec[0] if sec else ""
+            if inv["shares"] is not None:
+                row["quantity"] = f"{inv['shares']:.6f}"
+            pr = prices.get(lid)
+            if pr is not None:
+                row["price"] = f"{pr:.6f}"
+        yield row
+        # split lines (non-investment) as their own rows, marked in category
+        for s_cat, s_memo, s_amt in splits.get(lid, []):
+            scl = _qif_catline(q, s_cat) or ""
+            yield {
+                "account": acct_name,
+                "date": row["date"],
+                "amount": f"{s_amt/100:.2f}",
+                "payee": row["payee"],
+                "memo": _s(q, s_memo),
+                "check_num": "",
+                "category": scl,
+                "cleared": "",
+                "action": "split", "security": "", "quantity": "", "price": "",
+                "fitid": "",
+            }
+
+
 def convert(q, outdir):
     os.makedirs(outdir, exist_ok=True)
     splits, by_acct = _collect(q)
     fitid = _fitid_map(q)
+    prices = _price_map(q)
+    secs = _securities(q)
     now = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
     accts = [a for a in sorted(by_acct) if q.accts.get(a)]
     txtotal = sum(len(by_acct[a]) for a in accts)
@@ -479,6 +537,14 @@ def convert(q, outdir):
         for aid in accts:
             _qif_block(out, q, aid, splits, by_acct)
 
+    # combined CSV (every account; 'account' column distinguishes them)
+    with open(os.path.join(outdir, "all_accounts.csv"), "w", newline="", encoding="utf-8-sig") as cf:
+        wr = csv.DictWriter(cf, fieldnames=CSV_COLUMNS)
+        wr.writeheader()
+        for aid in accts:
+            for row in _csv_rows(q, aid, splits, by_acct, fitid, prices, secs):
+                wr.writerow(row)
+
     used = {}
     names = []
     for aid in accts:
@@ -487,6 +553,11 @@ def convert(q, outdir):
         stem = base if used[base] == 1 else f"{base}_{used[base]}"
         with open(os.path.join(outdir, stem + ".qif"), "w", encoding="cp1252", errors="replace") as out:
             _qif_block(out, q, aid, splits, by_acct)
+        with open(os.path.join(outdir, stem + ".csv"), "w", newline="", encoding="utf-8-sig") as cf:
+            wr = csv.DictWriter(cf, fieldnames=CSV_COLUMNS)
+            wr.writeheader()
+            for row in _csv_rows(q, aid, splits, by_acct, fitid, prices, secs):
+                wr.writerow(row)
         is_investment = (q.accts[aid][0] == 8)
         if not is_investment:
             _ofx_file(os.path.join(outdir, stem + ".ofx"), q, aid, by_acct, fitid, now)
@@ -537,16 +608,16 @@ def main():
                           os.path.splitext(os.path.basename(inpath))[0] + "_export")
     naccts, ntx, names = convert(q, outdir)
     print(f"\nExported {ntx} transactions from {naccts} account(s) to:\n  {outdir}\n")
-    print("  all_accounts.qif  (combined)")
+    print("  all_accounts.qif / all_accounts.csv  (combined)")
     for stem, n, is_inv in names:
         if is_inv:
-            print(f"  {stem}.qif   ({n} transactions)  [investment account: QIF only, no OFX]")
+            print(f"  {stem}.qif / {stem}.csv   ({n} transactions)  [investment: QIF/CSV only, no OFX]")
         else:
-            print(f"  {stem}.qif / {stem}.ofx   ({n} transactions)")
+            print(f"  {stem}.qif / {stem}.ofx / {stem}.csv   ({n} transactions)")
     if any(is_inv for _, _, is_inv in names):
-        print("\n  Note: investment accounts are exported to QIF only. OFX requires a registered")
-        print("  security ID (CUSIP) that Quicken files do not contain, so they cannot be written")
-        print("  as valid investment OFX.")
+        print("\n  Note: investment accounts are exported to QIF and CSV only. OFX requires a")
+        print("  registered security ID (CUSIP) that Quicken files do not contain, so they cannot")
+        print("  be written as valid investment OFX.")
     print()
     input("Done. Press Enter to close...")
 

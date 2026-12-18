@@ -1,16 +1,18 @@
 # QDF Export / Convert
 
-Export and convert the transactions from a **Quicken `.QDF` data file** into **QIF** and **OFX**,
+Export and convert the transactions from a **Quicken `.QDF` data file** into **QIF**, **OFX**, and **CSV**,
 without needing Quicken installed. Works on Windows, macOS, and Linux.
 
 It reads the Quicken file directly (decrypting it, including password-protected files), then writes a
 folder of exportable files:
 
 - `all_accounts.qif` — one combined QIF with every account
+- `all_accounts.csv` — one combined CSV (spreadsheet) with every account
 - `<account>.qif` — one QIF file per account
 - `<account>.ofx` — one OFX file per account
+- `<account>.csv` — one CSV (spreadsheet) file per account
 
-You can import these into GnuCash, Moneydance, Microsoft Money, newer Quicken, a spreadsheet, or
+You can import these into GnuCash, Moneydance, Microsoft Money, newer Quicken, Excel or any spreadsheet, or
 anything else that reads QIF/OFX.
 
 > This is an independent, unofficial tool. It is not affiliated with or endorsed by Quicken Inc.
