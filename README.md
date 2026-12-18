@@ -1,7 +1,7 @@
-# QDF Export
+# QDF Export / Convert
 
-Export the transactions from a **Quicken `.QDF` data file** to **QIF** and **OFX**, without needing
-Quicken installed. Works on Windows, macOS, and Linux.
+Export and convert the transactions from a **Quicken `.QDF` data file** into **QIF** and **OFX**,
+without needing Quicken installed. Works on Windows, macOS, and Linux.
 
 It reads the Quicken file directly (decrypting it, including password-protected files), then writes a
 folder of exportable files:
