@@ -301,6 +301,25 @@ def _tf_inv(p):
                 action=struct.unpack_from("<H", p, 0x91)[0] if len(p) >= 0x93 else 0)
 
 
+# Investment actions whose QIF transaction amount (the "T" line) comes from +0x93 rather than
+# +0x24. +0x24 is the register amount / carried cost basis; +0x93 is the signed transaction
+# amount (negative for a purchase, positive for proceeds). For Buy/Sell/ShtSell etc. the QIF "T"
+# is the signed cash amount at +0x93. Share transfers (0x13 Added/ShrsIn, 0x14 Removed/ShrsOut)
+# are deliberately excluded: QIF expects their "T" to be the positive cost carried with the
+# shares (+0x24), whereas +0x93 is minus that cost. Codes 0x29/0x2A also use +0x24 (per spec).
+_INV_AMT_0X93 = {0x01, 0x02, 0x04, 0x06, 0x08, 0x11, 0x12,
+                 0x1B, 0x1C, 0x1D, 0x1E, 0x20, 0x27, 0x28}
+
+
+def _inv_txn_amount(p, action):
+    """QIF transaction amount in cents for an investment row, selecting +0x93 or +0x24 by action.
+    Falls back to +0x24 when the selected field is 0 (e.g. ReinvDiv carries its value at +0x24)."""
+    a24 = struct.unpack_from("<q", p, 0x24)[0] if len(p) >= 0x2C else 0
+    a93 = struct.unpack_from("<q", p, 0x93)[0] if len(p) >= 0x9B else 0
+    v = a93 if action in _INV_AMT_0X93 else a24
+    return v if v != 0 else a24
+
+
 def _tf(p):
     return dict(day=p[0x06], month=p[0x07], year=p[0x08] + 1900,
                 amount=struct.unpack_from("<q", p, 0x24)[0],
@@ -380,7 +399,7 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
             out.write(f"I{price:.6f}\n")
         if inv["shares"] is not None and inv["shares"] != 0:
             out.write(f"Q{abs(inv['shares']):.6f}\n")
-        out.write(f"T{f['amount']/100:.2f}\n")
+        out.write(f"T{_inv_txn_amount(p, inv['action'])/100:.2f}\n")
         memo = _s(q, f["memo_ref"])
         if memo:
             out.write(f"M{memo}\n")
@@ -493,6 +512,7 @@ def _csv_rows(q, aid, splits, by_acct, fitid, prices, secs):
         }
         if is_inv:
             inv = _tf_inv(p)
+            row["amount"] = f"{_inv_txn_amount(p, inv['action'])/100:.2f}"
             row["action"] = _INV_ACTIONS.get(inv["action"], ("", ""))[0]
             sec = secs.get(inv["secref"])
             row["security"] = sec[0] if sec else ""
