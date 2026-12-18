@@ -84,15 +84,15 @@ OFX files include a transaction ID (`FITID`) for each entry — the bank's own I
 was originally downloaded from a bank, otherwise a stable ID derived from the Quicken record — so
 re-importing into another program can avoid creating duplicates.
 
-### Investment accounts: use the QIF file
+### Investment accounts: use the QIF or CSV file
 
-Investment/brokerage accounts (stocks, funds, etc.) are exported to **QIF only** — there is no `.ofx`
-file for them. OFX requires a registered security identifier (a CUSIP) for every security, and
-Quicken's data file does not store one (it keeps only the security's name and ticker). Because that
-identifier cannot be produced, a valid investment OFX file cannot be created. The QIF export
-identifies securities by name and includes the action, quantity, price, and amount, so **use the
-`.qif` file for investment accounts.** (Bank, cash, credit-card, asset, and liability accounts get
-both `.qif` and `.ofx`.)
+Investment/brokerage accounts (stocks, funds, etc.) are exported to **QIF and CSV only** — there is
+no `.ofx` file for them. OFX requires a registered security identifier (a CUSIP) for every security,
+and Quicken's data file does not store one (it keeps only the security's name and ticker). Because
+that identifier cannot be produced, a valid investment OFX file cannot be created. The QIF and CSV
+exports identify securities by name and include the action, quantity, price, and amount, so **use the
+`.qif` or `.csv` file for investment accounts.** (Bank, cash, credit-card, asset, and liability
+accounts get `.qif`, `.ofx`, and `.csv`.)
 
 ## Supported files
 
