@@ -44,7 +44,7 @@ If you don't already have Python 3, install it from the official site: **https:/
 
 ### 2. Download and extract this tool
 
-1. Go to the **Releases** page: **https://github.com/barberd/qdf-export/releases**
+1. Go to the **Releases** page: **https://github.com/barberd/quicken-qdf-export/releases**
 2. Under the latest release, download the **`Source code (zip)`**.
 3. **Extract/unzip it** (Windows: right-click → Extract All; macOS: double-click). You'll get a
    folder containing `qdf_export.py` and a couple of helper files.
