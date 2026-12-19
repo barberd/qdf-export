@@ -18,6 +18,12 @@ anything else that reads QIF/OFX.
 > This is an independent, unofficial tool. It is not affiliated with or endorsed by Quicken Inc.
 > Quicken is a trademark of its owner. It only **reads** your file; it never changes it.
 
+## Want to open your newer QDF in an older Quicken instead?
+
+If you don't want to export your data and would rather open a newer `.QDF` file in an older
+version of Quicken, there is a separate tool that rewrites the file's stored version stamp:
+**https://github.com/barberd/quicken-qdf-downgrader**
+
 ---
 
 ## How to use
