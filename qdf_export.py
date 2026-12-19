@@ -252,6 +252,7 @@ _INV_ACTIONS = {
     0x01: ("Buy", "BUY"),       0x02: ("BuyX", "BUY"),
     0x03: ("CGLong", "INCOME"), 0x05: ("CGShort", "INCOME"),
     0x07: ("Div", "INCOME"),    0x09: ("IntInc", "INCOME"),
+    0x08: ("MiscInc", "INCOME"),
     0x0C: ("ReinvDiv", "REINV"),0x0D: ("ReinvLg", "REINV"), 0x0E: ("ReinvSh", "REINV"),
     0x10: ("RtrnCap", "INCOME"),
     0x11: ("Sell", "SELL"),     0x12: ("SellX", "SELL"),
@@ -260,7 +261,8 @@ _INV_ACTIONS = {
     0x16: ("XIn", "BANK"),      0x17: ("XOut", "BANK"),
     0x19: ("ReinvInt", "REINV"),0x1B: ("IntIncX", "INCOME"),
     0x22: ("Grant", "OTHER"),   0x23: ("Vest", "OTHER"),   0x24: ("Exercise", "OTHER"),
-    0x27: ("ShtSell", "SELL"),  0x2C: ("ContribX", "BANK"), 0x2D: ("WithdrwX", "BANK"),
+    0x27: ("ShtSell", "SELL"),  0x29: ("Sell", "SELL"),
+    0x2C: ("ContribX", "BANK"), 0x2D: ("WithdrwX", "BANK"),
 }
 
 
@@ -387,10 +389,18 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
     for lid, p in sorted(by_acct[aid], key=lambda t: (t[1][0x08], t[1][0x07], t[1][0x06])):
         f = _tf(p)
         inv = _tf_inv(p)
+        # Action 0 rows are account opening/anchor placeholders (no action, no security,
+        # zero amount). They are not register transactions; emitting them with no QIF "N"
+        # makes importers reject the entry, so skip them entirely.
+        if inv["action"] == 0:
+            continue
+        # Every real investment row needs a QIF action ("N"); fall back to a generic income/
+        # expense action for any code we do not map, so the file always imports.
         qif_act = _INV_ACTIONS.get(inv["action"], (None, None))[0]
+        if not qif_act:
+            qif_act = "MiscInc" if _inv_txn_amount(p, inv["action"]) >= 0 else "MiscExp"
         out.write(f"D{f['month']:d}/{f['day']:d}/{f['year']:d}\n")
-        if qif_act:
-            out.write(f"N{qif_act}\n")
+        out.write(f"N{qif_act}\n")
         sec = secs.get(inv["secref"])
         if sec and sec[0]:
             out.write(f"Y{sec[0]}\n")
