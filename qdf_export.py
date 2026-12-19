@@ -249,10 +249,11 @@ def _fitid_map(q):
 # QDF investment action codes -> (QIF action, OFX action kind). OFX kind: BUY/SELL/INCOME/REINV/
 # XFER (share transfer) / BANK (cash in/out of the investment account).
 _INV_ACTIONS = {
+    0x00: ("Cash", "BANK"),
     0x01: ("Buy", "BUY"),       0x02: ("BuyX", "BUY"),
     0x03: ("CGLong", "INCOME"), 0x05: ("CGShort", "INCOME"),
     0x07: ("Div", "INCOME"),    0x09: ("IntInc", "INCOME"),
-    0x08: ("MiscInc", "INCOME"),
+    0x08: ("DivX", "INCOME"),
     0x0C: ("ReinvDiv", "REINV"),0x0D: ("ReinvLg", "REINV"), 0x0E: ("ReinvSh", "REINV"),
     0x10: ("RtrnCap", "INCOME"),
     0x11: ("Sell", "SELL"),     0x12: ("SellX", "SELL"),
@@ -261,9 +262,15 @@ _INV_ACTIONS = {
     0x16: ("XIn", "BANK"),      0x17: ("XOut", "BANK"),
     0x19: ("ReinvInt", "REINV"),0x1B: ("IntIncX", "INCOME"),
     0x22: ("Grant", "OTHER"),   0x23: ("Vest", "OTHER"),   0x24: ("Exercise", "OTHER"),
-    0x27: ("ShtSell", "SELL"),  0x29: ("Sell", "SELL"),
+    0x27: ("ShtSell", "SELL"),  0x29: ("CvrShrt", "SELL"),
     0x2C: ("ContribX", "BANK"), 0x2D: ("WithdrwX", "BANK"),
 }
+
+# Investment actions whose QIF "T" amount comes from +0x93 (the trade/proceeds field) rather
+# than +0x24 (the register amount / carried basis). For these, +0x24 can hold a partial basis
+# while +0x93 is the actual cash value. T is always written as a positive number and omitted
+# when zero.
+_INV_AMT_0X93 = {0x02, 0x11, 0x12, 0x27, 0x29}
 
 
 def _securities(q):
@@ -303,23 +310,19 @@ def _tf_inv(p):
                 action=struct.unpack_from("<H", p, 0x91)[0] if len(p) >= 0x93 else 0)
 
 
-# Investment actions whose QIF transaction amount (the "T" line) comes from +0x93 rather than
-# +0x24. +0x24 is the register amount / carried cost basis; +0x93 is the signed transaction
-# amount (negative for a purchase, positive for proceeds). For Buy/Sell/ShtSell etc. the QIF "T"
-# is the signed cash amount at +0x93. Share transfers (0x13 Added/ShrsIn, 0x14 Removed/ShrsOut)
-# are deliberately excluded: QIF expects their "T" to be the positive cost carried with the
-# shares (+0x24), whereas +0x93 is minus that cost. Codes 0x29/0x2A also use +0x24 (per spec).
-_INV_AMT_0X93 = {0x01, 0x02, 0x04, 0x06, 0x08, 0x11, 0x12,
-                 0x1B, 0x1C, 0x1D, 0x1E, 0x20, 0x27, 0x28}
-
-
 def _inv_txn_amount(p, action):
-    """QIF transaction amount in cents for an investment row, selecting +0x93 or +0x24 by action.
-    Falls back to +0x24 when the selected field is 0 (e.g. ReinvDiv carries its value at +0x24)."""
+    """QIF "T" amount in cents for an investment row, always positive and omitted when zero.
+    _INV_AMT_0X93 actions take +0x93 (trade/proceeds); the rest take the register amount +0x24,
+    falling back to +0x93 when +0x24 is zero (e.g. DivX)."""
     a24 = struct.unpack_from("<q", p, 0x24)[0] if len(p) >= 0x2C else 0
     a93 = struct.unpack_from("<q", p, 0x93)[0] if len(p) >= 0x9B else 0
-    v = a93 if action in _INV_AMT_0X93 else a24
-    return v if v != 0 else a24
+    v = a93 if action in _INV_AMT_0X93 else (a24 if a24 != 0 else a93)
+    return abs(v)
+
+
+def _inv_commission(p):
+    """Commission/fee in cents at +0xAB, or 0."""
+    return struct.unpack_from("<q", p, 0xAB)[0] if len(p) >= 0xB3 else 0
 
 
 def _tf(p):
@@ -369,13 +372,7 @@ def _qif_block(out, q, aid, splits, by_acct, secs=None):
         if memo:
             out.write(f"M{memo}\n")
         cl = _qif_catline(q, f["catref"])
-        if f["catref"] == aid:
-            # Self-transfer: Quicken's internal balance plug (opening balance / balance
-            # adjustment). A QIF transfer to the same account cannot be imported as a
-            # transfer (both sides are one account), so GnuCash drops or misposts it.
-            # Emit the portable opening-balance equity category instead.
-            out.write("L[Opening Balance]\n")
-        elif cl:
+        if cl:
             out.write(f"L{cl}\n")
         for s_cat, s_memo, s_amt in splits.get(lid, []):
             scl = _qif_catline(q, s_cat)
@@ -389,24 +386,23 @@ def _qif_block(out, q, aid, splits, by_acct, secs=None):
 
 def _qif_invest_block(out, q, aid, by_acct, secs, prices):
     """QIF !Type:Invst block for an investment (kind 8) account.
-    Fields: D date, N action, Y security, I price, Q quantity, T amount, M memo, L transfer acct."""
+    Fields: D date, N action, Y security, I price, Q quantity, T amount (positive, omitted when 0),
+    O commission, P payee, M memo, L transfer account, $ transferred amount."""
     name = q.accts[aid][1]
     out.write(f"!Account\nN{name}\nTInvst\n^\n!Type:Invst\n")
+    # register reference (0xF7 +0x00) -> account id, to resolve the other side of a transfer (0x56)
+    ref2acct = {}
+    for p2 in q.records.get(0xF7, {}).values():
+        if len(p2) >= 0x06:
+            ref2acct[struct.unpack_from("<I", p2, 0)[0]] = struct.unpack_from("<H", p2, 0x04)[0]
     for lid, p in sorted(by_acct[aid], key=lambda t: (t[1][0x08], t[1][0x07], t[1][0x06])):
         f = _tf(p)
         inv = _tf_inv(p)
-        # Action 0 rows are account opening/anchor placeholders (no action, no security,
-        # zero amount). They are not register transactions; emitting them with no QIF "N"
-        # makes importers reject the entry, so skip them entirely.
-        if inv["action"] == 0:
-            continue
-        # Every real investment row needs a QIF action ("N"); fall back to a generic income/
-        # expense action for any code we do not map, so the file always imports.
-        qif_act = _INV_ACTIONS.get(inv["action"], (None, None))[0]
-        if not qif_act:
-            qif_act = "MiscInc" if _inv_txn_amount(p, inv["action"]) >= 0 else "MiscExp"
+        act = inv["action"]
+        qif_act = _INV_ACTIONS.get(act, (None, None))[0]
         out.write(f"D{f['month']:d}/{f['day']:d}/{f['year']:d}\n")
-        out.write(f"N{qif_act}\n")
+        if qif_act:
+            out.write(f"N{qif_act}\n")
         sec = secs.get(inv["secref"])
         if sec and sec[0]:
             out.write(f"Y{sec[0]}\n")
@@ -415,16 +411,34 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
             out.write(f"I{price:.6f}\n")
         if inv["shares"] is not None and inv["shares"] != 0:
             out.write(f"Q{abs(inv['shares']):.6f}\n")
-        out.write(f"T{_inv_txn_amount(p, inv['action'])/100:.2f}\n")
+        amt = _inv_txn_amount(p, act)
+        if amt != 0:                       # omit the T line when the amount is zero
+            out.write(f"T{amt/100:.2f}\n")
+        comm = _inv_commission(p)
+        if comm:
+            out.write(f"O{comm/100:.2f}\n")
+        pay = _s(q, f["payee_ref"])
+        if pay and qif_act != "Cash":      # Cash rows carry no payee
+            out.write(f"P{pay}\n")
         memo = _s(q, f["memo_ref"])
         if memo:
             out.write(f"M{memo}\n")
-        # transfer/cash actions: L is the other account (category field points at an account)
-        cl = _qif_catline(q, f["catref"])
-        if f["catref"] == aid:
-            out.write("L[Opening Balance]\n")  # self-transfer balance plug; see note above
-        elif cl and cl.startswith("["):
-            out.write(f"L{cl}\n")
+        # Transfer line: the other account comes from the category handle (0x4E) when it names an
+        # account, else from the other side of the transfer (0x56 register ref). A self-transfer
+        # (Cash / balance adjustment) names this account.
+        xfer_acct = None
+        if f["catref"] == aid or (q.accts.get(f["catref"]) is not None):
+            xfer_acct = f["catref"]
+        else:
+            other_ref = struct.unpack_from("<I", p, 0x56)[0] if len(p) >= 0x5A else 0
+            cand = ref2acct.get(other_ref)
+            if cand is not None and cand != aid:
+                xfer_acct = cand
+        if xfer_acct is not None and q.accts.get(xfer_acct) is not None:
+            out.write(f"L[{q.accts[xfer_acct][1]}]\n")
+            if qif_act in ("XIn", "XOut", "BuyX", "SellX", "DivX", "IntIncX",
+                           "ContribX", "WithdrwX", "RtrnCapX", "CGLongX", "CGShortX"):
+                out.write(f"${amt/100:.2f}\n")   # transferred amount
         out.write("^\n")
 
 
