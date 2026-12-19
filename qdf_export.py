@@ -422,7 +422,10 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
         if price is not None and price != 0:
             out.write(f"I{price:.6f}\n")
         if inv["shares"] is not None and inv["shares"] != 0:
-            out.write(f"Q{abs(inv['shares']):.6f}\n")
+            qty = abs(inv["shares"])
+            if qif_act == "StkSplit":
+                qty *= 10            # QIF writes a stock-split ratio as the ratio times ten
+            out.write(f"Q{qty:.6f}\n")
         amt = _inv_txn_amount(p, act)
         if amt != 0:                       # omit the T line when the amount is zero
             out.write(f"T{amt/100:.2f}\n")
@@ -445,6 +448,8 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
         def _is_acct(ref):
             e = q.accts.get(ref)
             return e is not None and e[0] >= 3
+        _CASH_XFER = ("XIn", "XOut", "BuyX", "SellX", "DivX", "IntIncX",
+                      "ContribX", "WithdrwX", "RtrnCapX", "CGLongX", "CGShortX")
         xfer_acct = None
         if f["catref"] == aid or _is_acct(f["catref"]):
             xfer_acct = f["catref"]
@@ -453,10 +458,13 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
             cand = ref2acct.get(other_ref)
             if cand is not None and cand != aid:
                 xfer_acct = cand
+            elif cand == aid and qif_act in _CASH_XFER:
+                # cash-transfer action whose counterpart is in this account (e.g. a balancing
+                # cash adjustment): a self-transfer
+                xfer_acct = aid
         if xfer_acct is not None and q.accts.get(xfer_acct) is not None:
             out.write(f"L[{q.accts[xfer_acct][1]}]\n")
-            if qif_act in ("XIn", "XOut", "BuyX", "SellX", "DivX", "IntIncX",
-                           "ContribX", "WithdrwX", "RtrnCapX", "CGLongX", "CGShortX"):
+            if qif_act in _CASH_XFER:
                 out.write(f"${amt/100:.2f}\n")   # transferred amount
         out.write("^\n")
 
