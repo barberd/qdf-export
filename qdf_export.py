@@ -448,7 +448,10 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
         if inv["shares"] is not None and inv["shares"] != 0:
             qty = abs(inv["shares"])
             if qif_act == "StkSplit":
-                qty *= 10            # QIF writes a stock-split ratio as the ratio times ten
+                # A stock split stores the ratio (new shares per old); QIF expresses the split
+                # quantity as that ratio per ten old shares, i.e. ratio x 10 (a 5-for-2 split,
+                # ratio 2.5, is written as 25; a 5-for-4 split, ratio 1.25, as 12.5).
+                qty *= 10
             out.write(f"Q{qty:.6f}\n")
         amt = _inv_txn_amount(p, act)
         if amt != 0:                       # omit the T line when the amount is zero
