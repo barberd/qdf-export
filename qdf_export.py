@@ -335,10 +335,34 @@ def _inv_commission(p):
     return struct.unpack_from("<q", p, 0xAB)[0] if len(p) >= 0xB3 else 0
 
 
+# Negative codes in the numeric Num field map to these QIF/register labels.
+_NUM_CODES = {-1: "Print", -4: "FIXED", -5: "Send", -6: "DEP",
+              -7: "TXFR", -8: "ATM", -9: "EFT", -11: "Online Xfr"}
+
+
+def _num_field(p):
+    """Decode the 13-byte Num union at +0x2C into (text, check_number).
+    If the u32 at +0x2C is non-zero the field is NUL-terminated text (e.g. 'Sched', 'INTERAC',
+    'DEP'); otherwise the i32 at +0x30 is a check number (positive) or a negative code."""
+    if len(p) < 0x39:
+        return "", 0
+    if struct.unpack_from("<I", p, 0x2C)[0] != 0:
+        text = p[0x2C:0x39].split(b"\0")[0].decode("cp1252", "replace").strip()
+        return text, 0
+    n = struct.unpack_from("<i", p, 0x30)[0]
+    if n > 0:
+        return str(n), n
+    if n < 0:
+        return _NUM_CODES.get(n, ""), 0
+    return "", 0
+
+
 def _tf(p):
+    num_text, check_number = _num_field(p)
     return dict(day=p[0x06], month=p[0x07], year=p[0x08] + 1900,
                 amount=struct.unpack_from("<q", p, 0x24)[0],
-                checknum=struct.unpack_from("<i", p, 0x30)[0],
+                num=num_text,              # QIF "N" value: check number or code/text
+                checknum=check_number,     # numeric check number only (for OFX), else 0
                 catref=struct.unpack_from("<I", p, 0x4E)[0],
                 flags=struct.unpack_from("<I", p, 0x5F)[0],
                 payee_ref=struct.unpack_from("<I", p, 0x63)[0],
@@ -373,8 +397,8 @@ def _qif_block(out, q, aid, splits, by_acct, secs=None):
         f = _tf(p)
         out.write(f"D{f['month']:d}/{f['day']:d}/{f['year']:d}\n")
         out.write(f"T{f['amount']/100:.2f}\n")
-        if f["checknum"]:
-            out.write(f"N{f['checknum']}\n")
+        if f["num"]:
+            out.write(f"N{f['num']}\n")
         if f["flags"] & 0x1C:
             out.write("CX\n" if (f["flags"] >> 0x17) & 1 else "C*\n")
         pay = _s(q, f["payee_ref"])
@@ -563,7 +587,7 @@ def _csv_rows(q, aid, splits, by_acct, fitid, prices, secs):
             "amount": f"{f['amount']/100:.2f}",
             "payee": _s(q, f["payee_ref"]),
             "memo": _s(q, f["memo_ref"]),
-            "check_num": (f["checknum"] if f["checknum"] else ""),
+            "check_num": f["num"],
             "category": cl,
             "cleared": cleared,
             "action": "", "security": "", "quantity": "", "price": "",
