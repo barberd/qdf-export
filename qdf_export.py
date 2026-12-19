@@ -369,7 +369,13 @@ def _qif_block(out, q, aid, splits, by_acct, secs=None):
         if memo:
             out.write(f"M{memo}\n")
         cl = _qif_catline(q, f["catref"])
-        if cl:
+        if f["catref"] == aid:
+            # Self-transfer: Quicken's internal balance plug (opening balance / balance
+            # adjustment). A QIF transfer to the same account cannot be imported as a
+            # transfer (both sides are one account), so GnuCash drops or misposts it.
+            # Emit the portable opening-balance equity category instead.
+            out.write("L[Opening Balance]\n")
+        elif cl:
             out.write(f"L{cl}\n")
         for s_cat, s_memo, s_amt in splits.get(lid, []):
             scl = _qif_catline(q, s_cat)
@@ -415,7 +421,9 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
             out.write(f"M{memo}\n")
         # transfer/cash actions: L is the other account (category field points at an account)
         cl = _qif_catline(q, f["catref"])
-        if cl and cl.startswith("["):
+        if f["catref"] == aid:
+            out.write("L[Opening Balance]\n")  # self-transfer balance plug; see note above
+        elif cl and cl.startswith("["):
             out.write(f"L{cl}\n")
         out.write("^\n")
 
