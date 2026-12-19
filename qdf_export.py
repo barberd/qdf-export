@@ -355,7 +355,9 @@ def _qif_catline(q, catref):
     if not ent:
         return None
     kind, name = ent
-    return f"[{name}]" if kind in ACCOUNT_KINDS else name
+    if kind in (0, 1):            # income / expense category
+        return None if name.startswith("_") else name   # names starting "_" are internal
+    return f"[{name}]"            # any real account (bank, card, asset, liability, investment)
 
 
 def _qif_block(out, q, aid, splits, by_acct, secs=None):
@@ -436,8 +438,15 @@ def _qif_invest_block(out, q, aid, by_acct, secs, prices):
         # Transfer line: the other account comes from the category handle (0x4E) when it names an
         # account, else from the other side of the transfer (0x56 register ref). A self-transfer
         # (Cash / balance adjustment) names this account.
+        # Transfer line: the other account comes from the category handle (0x4E) when it names a
+        # real account, else from the other side of the transfer (0x56 register ref). A self-
+        # transfer (Cash / balance adjustment) names this account. Income/expense categories
+        # (kinds 0 and 1), including internal "_" categories, are not transfers.
+        def _is_acct(ref):
+            e = q.accts.get(ref)
+            return e is not None and e[0] >= 3
         xfer_acct = None
-        if f["catref"] == aid or (q.accts.get(f["catref"]) is not None):
+        if f["catref"] == aid or _is_acct(f["catref"]):
             xfer_acct = f["catref"]
         else:
             other_ref = struct.unpack_from("<I", p, 0x56)[0] if len(p) >= 0x5A else 0
