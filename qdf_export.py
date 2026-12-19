@@ -183,10 +183,12 @@ class QDF:
         return rt, bytes(out[:total])
 
     def _load(self):
+        self.all_records = []   # lossless (rt, lid, payload); records[] dict is lossy on collisions
         for fp, ln, lid in self.entries:
             rt, pl = self._readrec(fp, ln)
             if rt is not None:
                 self.records[rt][lid] = pl
+                self.all_records.append((rt, lid, pl))
 
     def _tables(self):
         for lid, pl in self.records.get(0x00, {}).items():
@@ -211,19 +213,27 @@ def _s(q, ref):
 
 
 def _collect(q):
-    splits = collections.defaultdict(list)
-    for lid, p in sorted(q.records.get(0x0B3, {}).items()):
-        if len(p) < 8:
+    # Gather split lines across all 0x0b3 fragments for a register reference. A split with more
+    # than 10 lines spans several records that share the register ref and differ by sequence
+    # number (+4); the lossy records[] dict keeps only one, so use the lossless all_records list.
+    frags = collections.defaultdict(list)
+    for rt, lid, p in getattr(q, "all_records", []):
+        if rt != 0x0B3 or len(p) < 8:
             continue
         parent = struct.unpack_from("<I", p, 0)[0]
-        count = struct.unpack_from("<H", p, 6)[0]
-        for i in range(count):
-            b = 8 + 77 * i
-            if b + 20 > len(p):
-                break
-            splits[parent].append((struct.unpack_from("<I", p, b)[0],
-                                   struct.unpack_from("<I", p, b + 8)[0],
-                                   struct.unpack_from("<q", p, b + 12)[0]))
+        seq = struct.unpack_from("<H", p, 4)[0]
+        frags[parent].append((seq, p))
+    splits = collections.defaultdict(list)
+    for parent, parts in frags.items():
+        for seq, p in sorted(parts):
+            count = struct.unpack_from("<H", p, 6)[0]
+            for i in range(count):
+                b = 8 + 77 * i
+                if b + 20 > len(p):
+                    break
+                splits[parent].append((struct.unpack_from("<I", p, b)[0],
+                                       struct.unpack_from("<I", p, b + 8)[0],
+                                       struct.unpack_from("<q", p, b + 12)[0]))
     by_acct = collections.defaultdict(list)
     for lid, p in q.records.get(0xF7, {}).items():
         if len(p) < 0x6B:
